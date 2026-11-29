@@ -71,18 +71,37 @@ _MESES = {
     "JAN": 1, "APR": 4, "AUG": 8, "DEC": 12,
 }
 
-# Palabras que suelen preceder a la fecha de vencimiento
-_ETIQUETA = (
-    r"(?:EXPIRY|EXP\.?\s*DATE|EXP|VENCIMIENTO|VENC|VTO|F\.?\s*VENC|FV|CADUCIDAD|CAD)"
-    r"\.?\s*[:\-]?\s*"
+# Etiquetas que preceden a la fecha de vencimiento (al final de la ventana previa)
+_RE_ETQ_VENC = re.compile(
+    r"(?:EXPIRY|EXP\.?\s*DATE|EXP|VENCIMIENTO|VENC|VTO|F\.?\s*VENC|FV|CADUCIDAD|CAD|USE\s*BY|BEST\s*BEFORE|BB)"
+    r"\.?\s*(?:DATE|FECHA)?\s*[:\-]?\s*$",
+    re.I,
+)
+# Etiquetas que preceden a la fecha de fabricación (esas se descartan)
+_RE_ETQ_FAB = re.compile(
+    r"(?:FABRICACION|FABRICACIÓN|FABRIC|FAB|MFG|MFD|ELABORACION|ELABORACIÓN|ELAB|PROD)"
+    r"\.?\s*(?:DATE|FECHA)?\s*[:\-]?\s*$",
+    re.I,
 )
 
-_RE_NUMERICA = re.compile(
-    _ETIQUETA + r"(?:(\d{1,2})[/\-.\s])?(\d{1,2})[/\-.\s](\d{2,4})", re.I
-)
-_RE_TEXTUAL = re.compile(
-    _ETIQUETA + r"(?:(\d{1,2})[/\-.\s])?([A-Za-z]{3})[A-Za-z]*[/\-.\s]?(\d{2,4})", re.I
-)
+_ANIO_MIN, _ANIO_MAX = 2015, 2045
+
+_MES = r"(0?[1-9]|1[0-2])"
+_SEP = r"[/\-.]"
+
+# Cada patrón devuelve (dia, mes, año) a través de grupos con nombre
+_PATRONES = [
+    # 15/06/2026
+    re.compile(r"(?<![\d/.\-])(?P<d>\d{1,2})" + _SEP + r"(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{4})(?![\d])"),
+    # 2026-06  /  2026/06
+    re.compile(r"(?<![\d/.\-])(?P<a>20\d{2})" + _SEP + r"(?P<m>" + _MES[1:-1] + r")(?![\d/])"),
+    # 06/2026  /  06-2026  /  06.2026
+    re.compile(r"(?<![\d/.\-])(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{4})(?![\d])"),
+    # 06/26  /  06-26
+    re.compile(r"(?<![\d/.\-])(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{2})(?![\d/])"),
+    # DIC 2026  /  DIC-26  /  DICIEMBRE 2026
+    re.compile(r"(?<![A-Za-z])(?P<t>[A-Za-z]{3})[A-Za-z]*[\s/.\-]*(?P<a>\d{4}|\d{2})(?![\d])"),
+]
 
 
 def _anio(a: str) -> int:
@@ -90,35 +109,74 @@ def _anio(a: str) -> int:
     return n + 2000 if n < 100 else n
 
 
-def _fin_de_mes(anio: int, mes: int) -> date:
-    """Las fechas de vencimiento valen hasta el último día del mes."""
-    return date(anio, mes, calendar.monthrange(anio, mes)[1])
+def _construir(g: dict):
+    """Arma un date (último día del mes si no hay día) o None si no es válida."""
+    try:
+        if "t" in g and g["t"] is not None:
+            mes = _MESES.get(g["t"].upper())
+            if not mes:
+                return None
+        else:
+            mes = int(g["m"])
+        anio = _anio(g["a"])
+        if not (_ANIO_MIN <= anio <= _ANIO_MAX):
+            return None
+        dia = g.get("d")
+        if dia is not None and 1 <= int(dia) <= calendar.monthrange(anio, mes)[1]:
+            return date(anio, mes, int(dia))
+        return date(anio, mes, calendar.monthrange(anio, mes)[1])
+    except (ValueError, KeyError):
+        return None
+
+
+def _candidatas(texto: str):
+    """Lista de (posicion, fecha, tipo) con tipo en {'venc', 'fab', 'suelta'}."""
+    vistas, salida = set(), []
+    for patron in _PATRONES:
+        for m in patron.finditer(texto):
+            f = _construir(m.groupdict())
+            if f is None:
+                continue
+            ini, fin = m.span()
+            if any(ini < f2 and fin > i2 for i2, f2 in vistas):
+                continue  # ya cubierta por un patrón más específico
+            vistas.add((ini, fin))
+            previo = texto[max(0, ini - 30):ini]
+            if _RE_ETQ_FAB.search(previo):
+                tipo = "fab"
+            elif _RE_ETQ_VENC.search(previo):
+                tipo = "venc"
+            else:
+                tipo = "suelta"
+            salida.append((ini, f, tipo))
+    return sorted(salida)
 
 
 def extraer_vencimiento(texto: str):
-    """Devuelve la fecha de vencimiento encontrada (date) o None."""
-    try:
-        m = _RE_TEXTUAL.search(texto)
-        if m:
-            mes = _MESES.get(m.group(2).upper())
-            if mes:
-                return _fin_de_mes(_anio(m.group(3)), mes)
-
-        m = _RE_NUMERICA.search(texto)
-        if m:
-            _, mes, anio = m.groups()
-            mes_n = int(mes)
-            if 1 <= mes_n <= 12:
-                return _fin_de_mes(_anio(anio), mes_n)
-    except ValueError:
-        # año fuera de rango, etc.
-        return None
-    return None
+    """
+    Devuelve (fecha, origen).
+      origen = 'etiqueta' si la fecha venía precedida por EXP/VENC/VTO...
+      origen = 'inferida' si no había etiqueta y se eligió la fecha más tardía
+               que no fuera de fabricación (el vencimiento siempre es posterior).
+      (None, None) si no se encontró ninguna.
+    """
+    cands = _candidatas(texto or "")
+    con_etiqueta = [f for _, f, t in cands if t == "venc"]
+    if con_etiqueta:
+        return max(con_etiqueta), "etiqueta"
+    sueltas = [f for _, f, t in cands if t == "suelta"]
+    if sueltas:
+        return max(sueltas), "inferida"
+    return None, None
 
 
 def estado_vencimiento(texto: str):
-    """Devuelve (fecha, estado) con estado en {'vigente', 'vencido', 'no_detectado'}."""
-    f = extraer_vencimiento(texto)
+    """
+    Devuelve (fecha, estado, origen)
+      estado in {'vigente', 'vencido', 'no_detectado'}
+      origen in {'etiqueta', 'inferida', None}
+    """
+    f, origen = extraer_vencimiento(texto)
     if f is None:
-        return None, "no_detectado"
-    return f, ("vencido" if f < date.today() else "vigente")
+        return None, "no_detectado", None
+    return f, ("vencido" if f < date.today() else "vigente"), origen
