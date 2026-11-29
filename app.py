@@ -129,13 +129,18 @@ if st.button("Evaluar", type="primary"):
     st.progress(min(max(p, 0.0), 1.0))
 
     st.subheader("Fecha de vencimiento")
-    fecha, estado = estado_vencimiento(texto_ocr)
+    fecha, estado, origen = estado_vencimiento(texto_ocr)
     if estado == "vencido":
         st.error(f"⚠️ Medicamento **vencido** (venció el {fecha:%d/%m/%Y}). No lo consumas.")
     elif estado == "vigente":
         st.success(f"Vigente hasta el {fecha:%d/%m/%Y}.")
     else:
         st.info("No se detectó una fecha de vencimiento en el texto. Revísala en el empaque.")
+    if origen == "inferida":
+        st.caption(
+            "La fecha no tenía etiqueta (EXP, VENC...). Se tomó la más tardía del texto "
+            "que no fuera de fabricación. Confírmala en el empaque."
+        )
 
 with st.expander("Limitaciones"):
     st.markdown(
