@@ -10,8 +10,13 @@ contra los valores de la hoja Datos_Orange (451 filas):
   ocr_con_simbolos      100.0 %
   ocr_confusion_digito  100.0 %
   tiene_concentracion    99.8 % (450 de 451)
+
+Además incluye la lectura de la fecha de vencimiento, que es una verificación
+aparte (no forma parte del modelo).
 """
+import calendar
 import re
+from datetime import date
 from difflib import SequenceMatcher
 
 NOMBRES_VARIABLES = [
@@ -57,3 +62,63 @@ def calcular_variables(nombre: str, texto_ocr: str) -> dict:
             (not tiene_conc) and bool(_RE_CONFUSION.search(texto_ocr))
         ),
     }
+
+
+# ------------------------------------------------- fecha de vencimiento
+_MESES = {
+    "ENE": 1, "FEB": 2, "MAR": 3, "ABR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AGO": 8, "SET": 9, "SEP": 9, "OCT": 10, "NOV": 11, "DIC": 12,
+    "JAN": 1, "APR": 4, "AUG": 8, "DEC": 12,
+}
+
+# Palabras que suelen preceder a la fecha de vencimiento
+_ETIQUETA = (
+    r"(?:EXPIRY|EXP\.?\s*DATE|EXP|VENCIMIENTO|VENC|VTO|F\.?\s*VENC|FV|CADUCIDAD|CAD)"
+    r"\.?\s*[:\-]?\s*"
+)
+
+_RE_NUMERICA = re.compile(
+    _ETIQUETA + r"(?:(\d{1,2})[/\-.\s])?(\d{1,2})[/\-.\s](\d{2,4})", re.I
+)
+_RE_TEXTUAL = re.compile(
+    _ETIQUETA + r"(?:(\d{1,2})[/\-.\s])?([A-Za-z]{3})[A-Za-z]*[/\-.\s]?(\d{2,4})", re.I
+)
+
+
+def _anio(a: str) -> int:
+    n = int(a)
+    return n + 2000 if n < 100 else n
+
+
+def _fin_de_mes(anio: int, mes: int) -> date:
+    """Las fechas de vencimiento valen hasta el último día del mes."""
+    return date(anio, mes, calendar.monthrange(anio, mes)[1])
+
+
+def extraer_vencimiento(texto: str):
+    """Devuelve la fecha de vencimiento encontrada (date) o None."""
+    try:
+        m = _RE_TEXTUAL.search(texto)
+        if m:
+            mes = _MESES.get(m.group(2).upper())
+            if mes:
+                return _fin_de_mes(_anio(m.group(3)), mes)
+
+        m = _RE_NUMERICA.search(texto)
+        if m:
+            _, mes, anio = m.groups()
+            mes_n = int(mes)
+            if 1 <= mes_n <= 12:
+                return _fin_de_mes(_anio(anio), mes_n)
+    except ValueError:
+        # año fuera de rango, etc.
+        return None
+    return None
+
+
+def estado_vencimiento(texto: str):
+    """Devuelve (fecha, estado) con estado en {'vigente', 'vencido', 'no_detectado'}."""
+    f = extraer_vencimiento(texto)
+    if f is None:
+        return None, "no_detectado"
+    return f, ("vencido" if f < date.today() else "vigente")
