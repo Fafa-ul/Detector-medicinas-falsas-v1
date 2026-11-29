@@ -73,20 +73,20 @@ _MESES = {
 
 # Etiquetas que preceden a la fecha de vencimiento (al final de la ventana previa)
 _RE_ETQ_VENC = re.compile(
-    r"(?:EXPIRY|EXP\.?\s*DATE|EXP|VENCIMIENTO|VENC|VTO|F\.?\s*VENC|FV|CADUCIDAD|CAD|USE\s*BY|BEST\s*BEFORE|BB)"
+    r"(?:EXPIRY|EXP\.?\s*DATE|EXP|VENCIMIENTO|VENC|VTO|F\.?\s*VENC|FV|CADUCIDAD|CAD|USE\s*BY|BEST\s*BEFORE|BB|(?<![A-Za-z])E)"
     r"\.?\s*(?:DATE|FECHA)?\s*[:\-]?\s*$",
     re.I,
 )
 # Etiquetas que preceden a la fecha de fabricación (esas se descartan)
 _RE_ETQ_FAB = re.compile(
-    r"(?:FABRICACION|FABRICACIÓN|FABRIC|FAB|MFG|MFD|ELABORACION|ELABORACIÓN|ELAB|PROD)"
+    r"(?:FABRICACION|FABRICACIÓN|FABRIC|FAB|MFG|MFD|ELABORACION|ELABORACIÓN|ELAB|PROD|(?<![A-Za-z])M|(?<![A-Za-z])F)"
     r"\.?\s*(?:DATE|FECHA)?\s*[:\-]?\s*$",
     re.I,
 )
 
 _ANIO_MIN, _ANIO_MAX = 2015, 2045
 
-_MES = r"(0?[1-9]|1[0-2])"
+_MES = r"(0{0,2}[1-9]|1[0-2])"
 _SEP = r"[/\-.]"
 
 # Cada patrón devuelve (dia, mes, año) a través de grupos con nombre
@@ -99,6 +99,8 @@ _PATRONES = [
     re.compile(r"(?<![\d/.\-])(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{4})(?![\d])"),
     # 06/26  /  06-26
     re.compile(r"(?<![\d/.\-])(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{2})(?![\d/])"),
+    # 05 2025  (separado por espacios, típico de impresión por inyección)
+    re.compile(r"(?<![\d/.\-])(?P<m>" + _MES[1:-1] + r")\s+(?P<a>20\d{2})(?![\d])"),
     # DIC 2026  /  DIC-26  /  DICIEMBRE 2026
     re.compile(r"(?<![A-Za-z])(?P<t>[A-Za-z]{3})[A-Za-z]*[\s/.\-]*(?P<a>\d{4}|\d{2})(?![\d])"),
 ]
@@ -129,8 +131,16 @@ def _construir(g: dict):
         return None
 
 
+def _normalizar(texto: str) -> str:
+    """Corrige confusiones típicas del OCR: la letra O leída en lugar del 0."""
+    texto = re.sub(r"(?<![A-Za-z])[Oo](?=\d)", "0", texto)
+    texto = re.sub(r"(?<=\d)[Oo](?=\d)", "0", texto)
+    return texto
+
+
 def _candidatas(texto: str):
     """Lista de (posicion, fecha, tipo) con tipo en {'venc', 'fab', 'suelta'}."""
+    texto = _normalizar(texto)
     vistas, salida = set(), []
     for patron in _PATRONES:
         for m in patron.finditer(texto):
@@ -180,3 +190,46 @@ def estado_vencimiento(texto: str):
     if f is None:
         return None, "no_detectado", None
     return f, ("vencido" if f < date.today() else "vigente"), origen
+
+
+# ------------------------------------------------- OCR enfocado en fechas
+def leer_fechas_foto(imagen, ancho_objetivo: int = 1800) -> str:
+    """
+    OCR pensado para encontrar la fecha de vencimiento en una foto.
+
+    La impresión de lote/fecha suele estar inclinada, en puntos y en letra pequeña,
+    sobre un fondo con ruido. Por eso:
+      1. se amplía la imagen,
+      2. se deja solo lo que es claramente más oscuro que su entorno (la tinta),
+      3. se prueban varias rotaciones y dos modos de lectura de Tesseract.
+    Devuelve el texto de la mejor lectura (la que trae la fecha con etiqueta, o si no,
+    alguna fecha). Si ninguna sirve, devuelve "".
+    """
+    import numpy as np
+    import pytesseract
+    from PIL import Image, ImageFilter, ImageOps
+
+    img = Image.open(imagen).convert("RGB")
+    gris = ImageOps.grayscale(img)
+    gris = gris.resize((ancho_objetivo, max(1, int(gris.height * ancho_objetivo / gris.width))), Image.LANCZOS)
+
+    a = np.asarray(gris).astype(float)
+    fondo = np.asarray(gris.filter(ImageFilter.GaussianBlur(25))).astype(float)
+    tinta = np.where(a < fondo - 30, 0, 255).astype("uint8")
+    binaria = Image.fromarray(tinta)
+
+    mejor_texto, mejor_rango = "", 0
+    for ang in (0, -22, -18, -26, -12, 12, 18, 22, 26, -32, 32):
+        rot = binaria if ang == 0 else binaria.rotate(ang, expand=True, fillcolor=255)
+        for psm in (6, 11):
+            try:
+                t = pytesseract.image_to_string(rot, config=f"--psm {psm}")
+            except pytesseract.TesseractError:
+                continue
+            _, origen = extraer_vencimiento(t)
+            rango = 2 if origen == "etiqueta" else (1 if origen == "inferida" else 0)
+            if rango > mejor_rango:
+                mejor_texto, mejor_rango = t, rango
+            if rango == 2:
+                return mejor_texto
+    return mejor_texto
