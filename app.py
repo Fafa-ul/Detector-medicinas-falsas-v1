@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import streamlit as st
 
-from caracteristicas import NOMBRES_VARIABLES, calcular_variables
+from caracteristicas import NOMBRES_VARIABLES, calcular_variables, estado_vencimiento
 
 RUTA_MODELO = Path(__file__).parent / "modelo_ocr.pkcls"
 
@@ -127,6 +127,15 @@ if st.button("Evaluar", type="primary"):
     else:
         st.success(f"Lectura **normal** · probabilidad de atípico {p:.0%}")
     st.progress(min(max(p, 0.0), 1.0))
+
+    st.subheader("Fecha de vencimiento")
+    fecha, estado = estado_vencimiento(texto_ocr)
+    if estado == "vencido":
+        st.error(f"⚠️ Medicamento **vencido** (venció el {fecha:%d/%m/%Y}). No lo consumas.")
+    elif estado == "vigente":
+        st.success(f"Vigente hasta el {fecha:%d/%m/%Y}.")
+    else:
+        st.info("No se detectó una fecha de vencimiento en el texto. Revísala en el empaque.")
 
 with st.expander("Limitaciones"):
     st.markdown(
