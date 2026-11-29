@@ -93,6 +93,8 @@ _SEP = r"[/\-.]"
 _PATRONES = [
     # 15/06/2026
     re.compile(r"(?<![\d/.\-])(?P<d>\d{1,2})" + _SEP + r"(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{4})(?![\d])"),
+    # 17.06.26  /  17/06/26
+    re.compile(r"(?<![\d/.\-])(?P<d>\d{1,2})" + _SEP + r"(?P<m>" + _MES[1:-1] + r")" + _SEP + r"(?P<a>\d{2})(?![\d/])"),
     # 2026-06  /  2026/06
     re.compile(r"(?<![\d/.\-])(?P<a>20\d{2})" + _SEP + r"(?P<m>" + _MES[1:-1] + r")(?![\d/])"),
     # 06/2026  /  06-2026  /  06.2026
@@ -193,43 +195,61 @@ def estado_vencimiento(texto: str):
 
 
 # ------------------------------------------------- OCR enfocado en fechas
-def leer_fechas_foto(imagen, ancho_objetivo: int = 1800) -> str:
+def leer_fechas_foto(imagen, ancho_objetivo: int = 1800, tiempo_max: float = 30.0) -> str:
     """
     OCR pensado para encontrar la fecha de vencimiento en una foto.
 
-    La impresión de lote/fecha suele estar inclinada, en puntos y en letra pequeña,
-    sobre un fondo con ruido. Por eso:
-      1. se amplía la imagen,
-      2. se deja solo lo que es claramente más oscuro que su entorno (la tinta),
-      3. se prueban varias rotaciones y dos modos de lectura de Tesseract.
-    Devuelve el texto de la mejor lectura (la que trae la fecha con etiqueta, o si no,
-    alguna fecha). Si ninguna sirve, devuelve "".
+    Las etiquetas y la impresión de lote/fecha suelen ser pequeñas, estar un poco
+    inclinadas, en puntos o en gris sobre gris. No hay un único preprocesamiento que
+    sirva para todas, así que se prueban varias combinaciones:
+      - imagen en gris con contraste ajustado, o solo la tinta (lo más oscuro que su entorno)
+      - varias rotaciones, de pocos a muchos grados
+      - dos modos de lectura de Tesseract (--psm 6 y --psm 11)
+    Se detiene en cuanto encuentra una fecha con etiqueta de vencimiento, o cuando dos
+    lecturas distintas coinciden en la misma fecha sin etiqueta. Si no, devuelve la mejor
+    lectura que tenga alguna fecha, o "" si ninguna sirvió.
     """
+    import time
+    from collections import Counter
+
     import numpy as np
     import pytesseract
     from PIL import Image, ImageFilter, ImageOps
 
     img = Image.open(imagen).convert("RGB")
     gris = ImageOps.grayscale(img)
-    gris = gris.resize((ancho_objetivo, max(1, int(gris.height * ancho_objetivo / gris.width))), Image.LANCZOS)
+    gris = gris.resize(
+        (ancho_objetivo, max(1, int(gris.height * ancho_objetivo / gris.width))), Image.LANCZOS
+    )
+    contraste = ImageOps.autocontrast(gris, cutoff=2)
 
     a = np.asarray(gris).astype(float)
     fondo = np.asarray(gris.filter(ImageFilter.GaussianBlur(25))).astype(float)
-    tinta = np.where(a < fondo - 30, 0, 255).astype("uint8")
-    binaria = Image.fromarray(tinta)
+    tinta = Image.fromarray(np.where(a < fondo - 30, 0, 255).astype("uint8"))
 
-    mejor_texto, mejor_rango = "", 0
-    for ang in (0, -22, -18, -26, -12, 12, 18, 22, 26, -32, 32):
-        rot = binaria if ang == 0 else binaria.rotate(ang, expand=True, fillcolor=255)
-        for psm in (6, 11):
-            try:
-                t = pytesseract.image_to_string(rot, config=f"--psm {psm}")
-            except pytesseract.TesseractError:
-                continue
-            _, origen = extraer_vencimiento(t)
-            rango = 2 if origen == "etiqueta" else (1 if origen == "inferida" else 0)
-            if rango > mejor_rango:
-                mejor_texto, mejor_rango = t, rango
-            if rango == 2:
-                return mejor_texto
-    return mejor_texto
+    votos = Counter()
+    textos = {}
+    inicio = time.monotonic()
+    for ang in (0, -8, -4, 4, 8, -22, -15, 15, 22, -30, 30):
+        for nombre, base, relleno in (("contraste", contraste, 200), ("tinta", tinta, 255)):
+            rot = base if ang == 0 else base.rotate(ang, expand=True, fillcolor=relleno)
+            for psm in (6, 11):
+                if time.monotonic() - inicio > tiempo_max:
+                    break
+                try:
+                    t = pytesseract.image_to_string(rot, config=f"--psm {psm}")
+                except pytesseract.TesseractError:
+                    continue
+                f, origen = extraer_vencimiento(t)
+                if f is None:
+                    continue
+                if origen == "etiqueta":
+                    return t
+                votos[f] += 1
+                textos.setdefault(f, t)
+                if votos[f] >= 2:
+                    return textos[f]
+    if votos:
+        f = max(votos, key=lambda d: (votos[d], d))
+        return textos[f]
+    return ""
