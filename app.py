@@ -4,6 +4,7 @@ Usa el Random Forest entrenado en Orange (archivo .pkcls).
 
 Ejecutar:  streamlit run app.py
 """
+import io
 import pickle
 from pathlib import Path
 
@@ -55,6 +56,16 @@ def predecir(modelo, valores: dict):
     return p_atipico, ("Atípico" if p_atipico >= 0.5 else "Normal")
 
 
+@st.cache_data(show_spinner=False)
+def leer_foto_cache(datos: bytes) -> str:
+    return leer_foto(io.BytesIO(datos))
+
+
+@st.cache_data(show_spinner=False)
+def buscar_fechas_cache(datos: bytes) -> str:
+    return leer_fechas_foto(io.BytesIO(datos))
+
+
 def leer_foto(imagen) -> str:
     """OCR con Tesseract. Intenta español y, si no está instalado, usa el idioma por defecto."""
     import pytesseract
@@ -90,6 +101,7 @@ nombre = st.text_input("Nombre del medicamento (como debería aparecer)")
 
 modo = st.radio("Texto del empaque", ["Pegar texto OCR", "Subir foto"], horizontal=True)
 texto_ocr = ""
+foto = None
 texto_fechas = ""  # lectura extra, pensada solo para encontrar la fecha
 if modo == "Pegar texto OCR":
     texto_ocr = st.text_area("Texto OCR", height=120)
@@ -98,20 +110,59 @@ else:
     if foto is not None:
         st.image(foto, width=300)
         try:
-            texto_ocr = leer_foto(foto)
+            texto_ocr = leer_foto_cache(foto.getvalue())
         except Exception as e:  # Tesseract no instalado, etc.
             st.error(f"No se pudo leer la foto: {e}")
         try:
-            foto.seek(0)
             with st.spinner("Buscando la fecha de vencimiento en la foto..."):
-                texto_fechas = leer_fechas_foto(foto)
-        except Exception:
-            texto_fechas = ""
-        texto_ocr = st.text_area("Texto leído (puedes corregirlo)", value=texto_ocr, height=120)
+                texto_fechas = buscar_fechas_cache(foto.getvalue())
+        except Exception as e:
+            st.error(f"No se pudo buscar la fecha en la foto: {e}")
+        if not texto_ocr.strip():
+            # la lectura normal no sacó texto: se usa el de la lectura especial de fechas
+            texto_ocr = texto_fechas
+
+# ---------------------------------------------- fecha de vencimiento
+# Se muestra apenas hay texto, sin esperar al botón "Evaluar" ni al modelo.
+texto_para_fecha = (texto_ocr + "\n" + texto_fechas).strip()
+if texto_para_fecha or foto is not None:
+    st.subheader("Fecha de vencimiento")
+    fecha, estado, origen = estado_vencimiento(texto_para_fecha)
+    if origen == "dudosa":
+        st.warning(
+            f"Solo se leyó una fecha ({fecha:%m/%Y}) y no tiene etiqueta, así que no se sabe si es "
+            "la de fabricación o la de vencimiento. Revísala en el empaque."
+        )
+    elif estado == "vencido":
+        st.error(f"⚠️ Medicamento **vencido** (venció el {fecha:%d/%m/%Y}). No lo consumas.")
+    elif estado == "vigente":
+        st.success(f"Vigente hasta el {fecha:%d/%m/%Y}.")
+    else:
+        st.info("No se detectó una fecha de vencimiento en el texto. Revísala en el empaque.")
+    if origen == "inferida":
+        st.caption(
+            "La fecha no tenía etiqueta (EXP, VENC, E...). Se tomó la más tardía de las "
+            "fechas leídas. Confírmala en el empaque."
+        )
+    if modo == "Subir foto":
+        with st.expander("Ver qué texto se leyó para buscar la fecha"):
+            st.code(texto_fechas or "(la lectura especial de fechas no devolvió ninguna fecha)")
+            try:
+                import pytesseract
+                st.caption(f"Tesseract {pytesseract.get_tesseract_version()}")
+            except Exception as e:
+                st.caption(f"Tesseract no disponible: {e}")
+    st.caption("Lectura de fechas v3")
 
 if st.button("Evaluar", type="primary"):
-    if not nombre.strip() or not texto_ocr.strip():
-        st.error("Completa el nombre y el texto OCR.")
+    if not nombre.strip():
+        st.error("Escribe el nombre del medicamento.")
+        st.stop()
+    if modo == "Subir foto" and foto is None:
+        st.error("Sube la foto del empaque.")
+        st.stop()
+    if not texto_ocr.strip():
+        st.error("No se pudo leer texto de la foto. Prueba con otra foto, más cerca y con buena luz.")
         st.stop()
     if datos_modelo is None:
         st.error("Falta el modelo (.pkcls).")
@@ -139,20 +190,6 @@ if st.button("Evaluar", type="primary"):
     else:
         st.success(f"Lectura **normal** · probabilidad de atípico {p:.0%}")
     st.progress(min(max(p, 0.0), 1.0))
-
-    st.subheader("Fecha de vencimiento")
-    fecha, estado, origen = estado_vencimiento(texto_ocr + "\n" + texto_fechas)
-    if estado == "vencido":
-        st.error(f"⚠️ Medicamento **vencido** (venció el {fecha:%d/%m/%Y}). No lo consumas.")
-    elif estado == "vigente":
-        st.success(f"Vigente hasta el {fecha:%d/%m/%Y}.")
-    else:
-        st.info("No se detectó una fecha de vencimiento en el texto. Revísala en el empaque.")
-    if origen == "inferida":
-        st.caption(
-            "La fecha no tenía etiqueta (EXP, VENC...). Se tomó la más tardía del texto "
-            "que no fuera de fabricación. Confírmala en el empaque."
-        )
 
 with st.expander("Limitaciones"):
     st.markdown(
