@@ -10,7 +10,12 @@ from pathlib import Path
 import numpy as np
 import streamlit as st
 
-from caracteristicas import NOMBRES_VARIABLES, calcular_variables, estado_vencimiento
+from caracteristicas import (
+    NOMBRES_VARIABLES,
+    calcular_variables,
+    estado_vencimiento,
+    leer_fechas_foto,
+)
 
 RUTA_MODELO = Path(__file__).parent / "modelo_ocr.pkcls"
 
@@ -85,6 +90,7 @@ nombre = st.text_input("Nombre del medicamento (como debería aparecer)")
 
 modo = st.radio("Texto del empaque", ["Pegar texto OCR", "Subir foto"], horizontal=True)
 texto_ocr = ""
+texto_fechas = ""  # lectura extra, pensada solo para encontrar la fecha
 if modo == "Pegar texto OCR":
     texto_ocr = st.text_area("Texto OCR", height=120)
 else:
@@ -95,6 +101,12 @@ else:
             texto_ocr = leer_foto(foto)
         except Exception as e:  # Tesseract no instalado, etc.
             st.error(f"No se pudo leer la foto: {e}")
+        try:
+            foto.seek(0)
+            with st.spinner("Buscando la fecha de vencimiento en la foto..."):
+                texto_fechas = leer_fechas_foto(foto)
+        except Exception:
+            texto_fechas = ""
         texto_ocr = st.text_area("Texto leído (puedes corregirlo)", value=texto_ocr, height=120)
 
 if st.button("Evaluar", type="primary"):
@@ -129,7 +141,7 @@ if st.button("Evaluar", type="primary"):
     st.progress(min(max(p, 0.0), 1.0))
 
     st.subheader("Fecha de vencimiento")
-    fecha, estado, origen = estado_vencimiento(texto_ocr)
+    fecha, estado, origen = estado_vencimiento(texto_ocr + "\n" + texto_fechas)
     if estado == "vencido":
         st.error(f"⚠️ Medicamento **vencido** (venció el {fecha:%d/%m/%Y}). No lo consumas.")
     elif estado == "vigente":
